@@ -609,6 +609,24 @@
       "series_key_field": "Document_No",
       "series_separator": "-",
       "series_source": {"table": "bc_posted_transfer_shipment", "column": "No", "date_column": "Posting_Date", "min_date": "2026-04-01"}
+    },
+    {
+      "_NOTE": "ADDED 2026-12-01: India TDS Entry (table 18691, published as TDS_Entries_Excel). One row per TDS deduction on a purchase invoice / payment line: Section (194C/194H/194J...), Deductee_PAN_No, TDS_Base_Amount, TDS_Percent, TDS_Amount, Total_TDS_Including_SHE_CESS. ~101k rows from 2024-04-08, so loaded whole; narrow rows -> max_page_size 10000. TDS_Paid is false on EVERY row (checked 2026-12-01: 0 of 100,834 true), so this ERP does not mark challan payment here and the flag cannot drive an open-entry refresh. The page has no SystemModifiedAt, so Posting_Date incremental with a 30-day lookback (same as Vendor_Ledger_Entries_Excel) for back-dated purchase postings. A reversal posts new entries rather than editing old ones.",
+      "name": "TDS_Entries_Excel",
+      "display_name": "TDS Entries",
+      "object_type": "Table",
+      "object_id": 18691,
+      "table_name": "bc_tds_entries",
+      "primary_key": "Entry_No",
+      "sync_strategy": "date",
+      "history_field": "Posting_Date",
+      "incremental_field": "Posting_Date",
+      "incremental_is_datetime": false,
+      "chunk": "monthly",
+      "lookback_days": 30,
+      "max_page_size": 10000,
+      "sync_start_date": "2024-04-01",
+      "enabled": true
     }
   ]
 }
