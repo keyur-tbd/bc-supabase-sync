@@ -84,6 +84,24 @@ begin
     t := clock_timestamp();
     refresh materialized view concurrently public.o2c_invoice_lines;
     perform public.o2c_log_step(t0, 'bridge', 'o2c_invoice_lines', t);
+
+    -- Birbal migration 470 (2026-12-04): a GRN product code with no ERP item in ref_platform_item_map leaves its invoices
+    -- at GRN header only. platform_item_map_auto() maps the codes the invoices prove (invoiced qty = GRN qty, one clear
+    -- winner) from the last run's o2c_grn_matched, BEFORE o2c_grn_lines is rebuilt below, so the new rows link in this
+    -- same run; it also writes the board's list of the codes still open. Its absence or failure must not fail the refresh.
+    t := clock_timestamp();
+    begin
+        perform public.platform_item_map_auto(true);
+        perform public.o2c_log_step(t0, 'bridge', 'platform_item_map_auto', t);
+    exception
+        when undefined_function then
+            raise warning 'platform_item_map_auto() not present (Birbal migration 470 not applied); skipped';
+            perform public.o2c_log_step(t0, 'bridge', 'platform_item_map_auto', t, false, 'not present');
+        when others then
+            raise warning 'platform_item_map_auto failed: %', sqlerrm;
+            perform public.o2c_log_step(t0, 'bridge', 'platform_item_map_auto', t, false, sqlerrm);
+    end;
+
     t := clock_timestamp();
     refresh materialized view public.o2c_grn_lines;
     perform public.o2c_log_step(t0, 'bridge', 'o2c_grn_lines', t);
