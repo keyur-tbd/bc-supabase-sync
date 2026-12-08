@@ -519,7 +519,8 @@ select x.invoice_no as cancelled_invoice_no, x.invoice_date as cancelled_invoice
 comment on view warehouse.o2c_invoice_replacements is
   'One row per CANCELLED FY27 invoice (BC Cancel/Correct or an INC credit memo) and the LIVE invoice raised against the same PO in its place, if any. Migration 169.';
 
--- Birbal migrations 183 / 197 / 314 / 449: this is the live definition of 2026-12-03, as the database prints it.
+-- Birbal migrations 183 / 197 / 314 / 449 / 487: this is the live definition of 2026-12-03, as the database prints it,
+-- plus 487 (2026-12-08): C00524 grn_date falls back to public.blinkit_portal_invoices (PartnersBiz portal export).
 -- 449 (owner: "DMG and FR is always Short GRN"): shgrn_cm_* and credit_status also count the memos whose reason
 -- warehouse.return_reason_map folds into SHGRN. The matview above still takes raw SHGRN only. A Birbal migration
 -- that changes this view must be copied here, or a rebuild of this file undoes it.
@@ -626,7 +627,7 @@ create or replace view warehouse.o2c_bridge as
         CASE
             WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_date
             WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::date
-            ELSE b.grn_date
+            ELSE COALESCE(b.grn_date, bpi.grn_date)
         END AS grn_date,
         CASE
             WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_qty
@@ -735,6 +736,8 @@ create or replace view warehouse.o2c_bridge as
      LEFT JOIN public.bc_item_card bic ON (((bic."No" = bil.erp_item_no_raw) AND (bil.erp_item_no_raw <> b.erp_item_no))))
      LEFT JOIN xi ON xi.invoice_no = b.invoice_no
      LEFT JOIN xl ON xl.invoice_no = b.invoice_no AND xl.erp_item_no = b.erp_item_no
+     -- Birbal 487: Blinkit BCPL GRN dates from the PartnersBiz portal (hot_grn has none)
+     LEFT JOIN public.blinkit_portal_invoices bpi ON bpi.invoice_id = b.invoice_no AND b.customer_no = 'C00524'::text
      CROSS JOIN LATERAL ( SELECT
             -- item-level memos name themselves; a line no memo names lists the invoice's
             CASE WHEN xl.invoice_no IS NOT NULL AND b.shgrn_cm_qty IS NOT NULL THEN concat_ws(', '::text, b.shgrn_cm_nos, xl.cm_nos)
