@@ -156,13 +156,19 @@ with raw as (
     union all
     -- Flipkart Minutes (hyperlocal) seller-portal PO report, pasted into the FLIPKART QUICK tab of the Amazon workbook
     -- (sheet_grn_loader, 2026-10-16). One row per PO x FSN; the FLS... PO is our External_Document_No on C00048. Only
-    -- CLOSED / CANCELLED lines are final: an open PO (APPROVED, DORMANT) is left out so its invoice stays "GRN pending"
+    -- CLOSED / CANCELLED lines are final: an open PO (APPROVED) is left out so its invoice stays "GRN pending"
     -- instead of reading as short. A CANCELLED line received nothing.
+    -- Owner 2026-12-09: from mid-Nov 2026 Flipkart stopped closing received POs (they sit APPROVED, then DORMANT). An
+    -- APPROVED line is final too once its PO is DORMANT or past its expiry date (IST) with nothing receiving or in
+    -- transit: Flipkart receives nothing more against an expired PO.
     select 'flipkart_quick_grn', g.id, 'Flipkart Quick', array(select customer_no from warehouse.channel_map where platform = 'Flipkart Quick'), g.po_id, null, null, null, g.product_id, 'Flipkart Quick',
            coalesce(g.received_quantity, 0), g.ordered_quantity, nullif(g.rejected_quantity, 0),
            case when g.po_item_status = 'CANCELLED' then 'po cancelled' when coalesce(g.rejected_quantity, 0) > 0 then 'rejected' end, g.source_file
     from public.flipkart_quick_grn g
     where g.po_item_status in ('CLOSED', 'CANCELLED')
+       or (g.po_item_status = 'APPROVED'
+           and (g.po_status = 'DORMANT' or g.expiry_date < (now() at time zone 'Asia/Kolkata')::date)
+           and coalesce(g.receiving_in_progress_quantity, 0) = 0 and coalesce(g.in_transit_quantity, 0) = 0)
 ),
 split as (
     select r.*, upper(regexp_replace(replace(coalesce(r.po, ''), U&'\FFFD', ''), '[^A-Za-z0-9]+$', '')) as po_number,   -- upper: Cropbasket's portal writes 682026.dbe.po.10, the ERP 682026.DBE.PO.10

@@ -18,7 +18,7 @@ where customer_no = 'C00356' and not reviewed;
 -- o2c_sync_customer_ref() keeps the platform in step with channel_map, so the family is addressed by platform, not by code.
 update public.ref_customer_invoicing set
     grn_feed = 'flipkart_quick_grn / flipkart_cb_grn / flipkart_ppr_grn / fatema_grn / slveggies_grn',
-    grn_match_rule = 'flipkart_quick_grn (Flipkart Minutes portal PO report, FLIPKART QUICK tab of sheet 1IjwfjZg..., loader sheet_grn_loader, 3-hourly since 2026-10-16) by PO + FSN, CLOSED / CANCELLED PO lines only; its FLS... POs are invoiced on C00048 FLIPKART INDIA. The partners'' own GRN documents (flipkart_cb_grn = Cropbasket, flipkart_ppr_grn = PRR; fatema_grn and slveggies_grn have never received a file) by PO number across every Flipkart Minutes entity (channel_map platform Flipkart Quick)',
+    grn_match_rule = 'flipkart_quick_grn (Flipkart Minutes portal PO report, FLIPKART QUICK tab of sheet 1IjwfjZg..., loader sheet_grn_loader, 3-hourly since 2026-10-16) by PO + FSN, CLOSED / CANCELLED PO lines, and APPROVED lines once the PO is DORMANT or past its expiry date with nothing in transit (2026-12-09); its FLS... POs are invoiced on C00048 FLIPKART INDIA. The partners'' own GRN documents (flipkart_cb_grn = Cropbasket, flipkart_ppr_grn = PRR; fatema_grn and slveggies_grn have never received a file) by PO number across every Flipkart Minutes entity (channel_map platform Flipkart Quick)',
     updated_at = now()
 where platform = 'Flipkart Quick' and not reviewed
   and (grn_feed is distinct from 'flipkart_quick_grn / flipkart_cb_grn / flipkart_ppr_grn / fatema_grn / slveggies_grn'
