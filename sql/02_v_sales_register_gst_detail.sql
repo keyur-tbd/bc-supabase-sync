@@ -653,11 +653,23 @@ SELECT
     -- report on all 8,317 April rows that have no GST ledger entry. It also
     -- covers the 3 items that appear nowhere in the ledger, which an
     -- inferred-from-the-ledger HSN never could.
-    COALESCE(g.gst_group_code,
-             CASE WHEN d.lookup_item IS NOT NULL THEN ic."GST_Group_Code" END, '')
+    --
+    -- Birbal 482 + 483 (GSTR-1, 2026-12-08, applied to the database there and
+    -- copied here so a re-apply cannot undo them): the return shows a line as
+    -- BILLED. A credit memo line with no GST ledger entry takes HSN and group
+    -- from its sales return order line (via the memo line's Order_No) first;
+    -- the item card is used only when its own rate is 0, i.e. agrees with an
+    -- untaxed line. Otherwise both stay blank - the HSN billed is not in the
+    -- ERP feed (Gujarat croissant billed 19051000 at 0% vs card 19054000 at 5%).
+    COALESCE(g.gst_group_code, sro.gst_group_code,
+             CASE WHEN d.lookup_item IS NOT NULL
+                   AND COALESCE(substring(ic."GST_Group_Code" FROM '([0-9.]+)%')::numeric, 0) = 0
+                  THEN ic."GST_Group_Code" END, '')
                                                           AS "GST Group Code",
-    COALESCE(g.hsn_sac,
-             CASE WHEN d.lookup_item IS NOT NULL THEN ic."HSN_SAC_Code" END, '')
+    COALESCE(g.hsn_sac, sro.hsn_sac,
+             CASE WHEN d.lookup_item IS NOT NULL
+                   AND COALESCE(substring(ic."GST_Group_Code" FROM '([0-9.]+)%')::numeric, 0) = 0
+                  THEN ic."HSN_SAC_Code" END, '')
                                                           AS "GST HSN/SAC",
     COALESCE(g.gst_percent, 0)                            AS "GST %",
     COALESCE(g.gst_group_type, 'Goods')                   AS "GST Group Type",
@@ -710,6 +722,19 @@ LEFT JOIN gst g
       AND g.doc_type = d.document_type
 LEFT JOIN gst_doc  gd ON gd.doc_no    = d.doc_no
 LEFT JOIN public.bc_item_card     ic ON ic."No"       = d.lookup_item
+LEFT JOIN LATERAL (                       -- Birbal 483: HSN billed on the return order line
+    SELECT MAX(sl."HSN_SAC_Code")   AS hsn_sac,
+           MAX(sl."GST_Group_Code") AS gst_group_code
+    FROM public.bc_posted_sales_credit_memo_lines cl
+    JOIN public.bc_sales_return_order_lines sl
+      ON sl."Document_No" = cl."Order_No" AND sl."No" = cl."No"
+    WHERE d.document_type = 'Credit Memo'
+      AND g.hsn_sac IS NULL
+      AND cl."Document_No" = d.doc_no
+      AND cl."No" = d.lookup_item
+      AND COALESCE(cl."Order_No", '') <> ''
+      AND COALESCE(sl."HSN_SAC_Code", '') <> ''
+) sro ON true
 LEFT JOIN loc_gstin lg ON lg.location_code = d.company_location
 LEFT JOIN cost c
        ON c.doc_no = d.doc_no
