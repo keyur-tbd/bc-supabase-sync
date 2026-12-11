@@ -312,6 +312,32 @@ class SyncService:
             total_failed += f
             self._db.save_resume_point(name, next_url, total_processed)
 
+        # A longer look-back for part of the page only. Value entries for a
+        # purchase invoice carry the invoice's Posting_Date, and invoices are
+        # often posted weeks after that date at a month-end close (Birbal's
+        # interim report tie-out, 2026-12-11: 27PIBLR-01239, dated 12 Nov,
+        # posted around 30 Nov, never reached bc_value_entries under the 7-day
+        # look-back, so its GRN stayed 'received not invoiced' here). Widening
+        # the whole service would re-read a month of SALES value entries on
+        # every run; each item here re-reads only the rows its filter selects
+        # (AND-ed with the incremental floor and the service's static filter).
+        for extra in service.get("incremental_extra_lookbacks", []) or []:
+            extra_floor = watermark - timedelta(days=int(extra["lookback_days"]))
+            if not incremental_is_datetime:
+                extra_floor = extra_floor.date() if isinstance(extra_floor, datetime) else extra_floor
+            base = build_incremental_filter(incremental_field, extra_floor, is_datetime=incremental_is_datetime)
+            extra_filter = f"({base}) and ({extra['filter']})"
+            logger.info(
+                f"[{name}] Incremental extra look-back on {incremental_field} ge {extra_floor} "
+                f"({extra['lookback_days']}d) for {extra['filter']}."
+            )
+            for records, next_url in self._api.fetch_pages(name, odata_filter=extra_filter):
+                p, f = self._process_page(name, table_name, primary_key, None, records, stats,
+                                          quarantine_invalid=quarantine_invalid)
+                total_processed += p
+                total_failed += f
+                self._db.save_resume_point(name, next_url, total_processed)
+
         # Mutable ledgers (e.g. customer ledger entries) change long after
         # they were posted - an invoice from last year gets Closed_at_Date /
         # Open / Remaining_Amount updated when a payment is applied. BC

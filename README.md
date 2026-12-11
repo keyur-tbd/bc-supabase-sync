@@ -36,7 +36,7 @@ BC):
 | `Posted_Transfer_Shipment_Excel` (TRS headers with e-invoice, from 2026-04-01; GSTR-1 transfers) | `bc_posted_transfer_shipment` | date | `Posting_Date` | `Posting_Date` (40-day lookback) |
 | `Posted_Transfer_Shipment_ExcelTransferShipmentLines` (FY 2026-27 series only; all lines incl. 0%-rated) | `bc_posted_transfer_shipment_lines` | series_key | — | `Document_No` |
 | `Customer_Card_Excel` | `bc_customer_card` | full_refresh | — | — |
-| `Value_Entries_Excel` (sales + purchase entries, `static_filter`; purchases since 2026-11-20) | `bc_value_entries` | date | `Posting_Date` | `Posting_Date` |
+| `Value_Entries_Excel` (sales + purchase + output entries, `static_filter`; purchases since 2026-11-20, output since 2026-12-11) | `bc_value_entries` | date | `Posting_Date` | `Posting_Date` (7-day lookback; purchase + output 35 days via `incremental_extra_lookbacks`) |
 | `purchaseDocuments` (Purchase Header: orders + draft invoices, `static_filter`, prune) | `bc_purchase_documents` | full_refresh | — | — |
 | `purchaseDocumentLines` (Purchase Line: orders + draft invoices, `static_filter`, prune) | `bc_purchase_document_lines` | full_refresh | — | — |
 | `purchaseReceipts` (**API v2.0**, posted GRN headers) | `bc_api_purchase_receipts` | date | `postingDate` | `lastModifiedDateTime` (datetime) |
@@ -1040,7 +1040,20 @@ services with `--mode full`; budget roughly 0.9 GB per additional year.
 `Value_Entries_Excel` uses the other new option, `static_filter` - an OData
 predicate AND-ed into every request for a service. `Item_Ledger_Entry_Type eq
 'Sale'` keeps the purchase/output/consumption/adjustment entries out of the
-database entirely: 714k rows instead of 1.17M for FY 2026-27.
+database entirely: 714k rows instead of 1.17M for FY 2026-27. (Since widened:
+`Purchase` on 2026-11-20 for Birbal's PO-to-payment view, `Output` on 2026-12-11
+for the interim document report, BC report 74431.)
+
+`Value_Entries_Excel` is also the one service with `incremental_extra_lookbacks`:
+a list of `{lookback_days, filter}`, each an extra incremental pass that re-reads
+only the rows its filter selects, `lookback_days` back from the watermark. It
+exists because purchase invoices are posted at month end with a back-dated
+`Posting_Date`: 27PIBLR-01239 (dated 12 Nov, posted around 30 Nov) never reached
+`bc_value_entries` under the 7-day look-back, so its GRN stayed "received, not
+invoiced" here while BC had it invoiced. Purchase and output entries are now
+re-read 35 days back on every run; sales, the bulk of the rows, keep 7 days.
+After changing the static filter or a look-back, load the gap once with
+`scripts/backfill_value_entries_window.py <type> <from> <to-exclusive>`.
 
 ### Disk alerts and auto-budgeting - START HERE if you got an email
 
