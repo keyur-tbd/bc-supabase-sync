@@ -1,0 +1,75 @@
+name: Value entries backfill (one-off)
+
+# Runs scripts/backfill_value_entries_window.py for ONE item-ledger entry type
+# over a bounded Posting_Date range, with the same secrets as bc_sync.yml.
+# Needed after Value_Entries_Excel's static_filter is widened (Output, 2026-12-11)
+# or a look-back is lengthened: the scheduled incremental only covers the
+# look-back window, so older history has to be loaded once.
+#
+# The script touches nothing in etl_sync_state and both sides upsert on
+# Entry_No, so it may run alongside the scheduled sync: deliberately NOT in
+# the bc-sync concurrency group.
+
+on:
+  workflow_dispatch:
+    inputs:
+      entry_type:
+        description: "Item_Ledger_Entry_Type (must be in the service's static_filter)"
+        required: true
+        type: choice
+        options:
+          - Output
+          - Purchase
+          - Sale
+      start:
+        description: "First Posting_Date, YYYY-MM-DD (inclusive)"
+        required: true
+        type: string
+      end:
+        description: "End Posting_Date, YYYY-MM-DD (EXCLUSIVE - use tomorrow to include today)"
+        required: true
+        type: string
+
+concurrency:
+  group: value-entries-backfill-${{ github.event.inputs.entry_type }}
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backfill value entries
+        env:
+          BC_CLIENT_ID: ${{ secrets.BC_CLIENT_ID }}
+          BC_CLIENT_SECRET: ${{ secrets.BC_CLIENT_SECRET }}
+          BC_TENANT_ID: ${{ secrets.BC_TENANT_ID }}
+          BC_ENVIRONMENT: ${{ secrets.BC_ENVIRONMENT }}
+          BC_COMPANY_ID: ${{ secrets.BC_COMPANY_ID }}
+          BC_MAXPAGESIZE: ${{ vars.BC_MAXPAGESIZE || '5000' }}
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          SUPABASE_DB_SCHEMA: ${{ vars.SUPABASE_DB_SCHEMA || 'public' }}
+          SUPABASE_DB_SSLROOTCERT: ${{ github.workspace }}/prod-ca-2021.crt
+          SUPABASE_DB_SSLMODE: verify-full
+          PG_LOWERCASE_COLUMNS: ${{ vars.PG_LOWERCASE_COLUMNS || 'false' }}
+          SUPABASE_RAW_JSON_EXCLUDE_TABLES: >-
+            ${{ vars.SUPABASE_RAW_JSON_EXCLUDE_TABLES || '*' }}
+          SUPABASE_DISK_LIMIT_GB: ${{ vars.SUPABASE_DISK_LIMIT_GB || '112' }}
+          SUPABASE_DISK_STOP_PCT: ${{ vars.SUPABASE_DISK_STOP_PCT || '85' }}
+          ENTRY_TYPE: ${{ github.event.inputs.entry_type }}
+          START: ${{ github.event.inputs.start }}
+          END: ${{ github.event.inputs.end }}
+        run: |
+          python scripts/backfill_value_entries_window.py "$ENTRY_TYPE" "$START" "$END"
