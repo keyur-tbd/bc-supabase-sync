@@ -633,6 +633,29 @@
       "max_page_size": 10000,
       "sync_start_date": "2024-04-01",
       "enabled": true
+    },
+    {
+      "_NOTE": "ADDED 2026-12-14 for Birbal's Plant boards (allocation vs transfer shipment): the Transfer Header of transfer orders still in the ERP (page 5740). A few hundred rows: the ERP deletes an order once it is fully shipped and received, so this page mostly holds open orders. No timestamp -> full_refresh, and NO prune on purpose: a row that disappears from the ERP keeps its last seen state here, which is the only record of what was ordered against what was shipped. Status Open = still a draft, Released = ready to ship.",
+      "name": "Transfer_Order_Excel",
+      "display_name": "Transfer Orders",
+      "object_type": "Page",
+      "object_id": 5740,
+      "table_name": "bc_transfer_order",
+      "primary_key": "No",
+      "sync_strategy": "full_refresh",
+      "enabled": true
+    },
+    {
+      "_NOTE": "ADDED 2026-12-14 with Transfer_Order_Excel: the Transfer Line rows (lines subpage of page 5740). Quantity = ordered (the allocation), Quantity_Shipped, Quantity_Received, Qty_to_Ship per order line. ~19k rows. Full refresh, no prune (see the header's note). Date_filter / Location_Filter are page filters echoed back, not data.",
+      "name": "Transfer_Order_ExcelTransferLines",
+      "display_name": "Transfer Order Lines",
+      "object_type": "Page",
+      "object_id": 5741,
+      "table_name": "bc_transfer_order_lines",
+      "primary_key": ["Document_No", "Line_No"],
+      "sync_strategy": "full_refresh",
+      "enabled": true,
+      "max_page_size": 10000
     }
   ]
 }
