@@ -289,6 +289,20 @@
       "max_page_size": 10000
     },
     {
+      "_NOTE": "ADDED 2026-12-16: lines of posted purchase credit memos (our debit notes, 27DN...). Finance types a debit note's narration on its LINES, and BC does not carry it to the ledger; Birbal 522 reads the expense month from it. Page 141, published as its own service. No date field, and the DN series has no separator, so full refresh (~3.1k lines in all, ~10 s). Must have run once before Birbal migration 522.",
+      "name": "Posted_Purchase_Credit_Memo_Excel_Lines",
+      "display_name": "Posted Purchase Credit Memo Lines",
+      "object_type": "Page",
+      "object_id": 141,
+      "table_name": "bc_posted_purchase_cr_memo_lines",
+      "primary_key": [
+        "Document_No",
+        "Line_No"
+      ],
+      "sync_strategy": "full_refresh",
+      "enabled": true
+    },
+    {
       "_NOTE": "Vendor Ledger Entries (page 29). ~36k rows, all from 2024-04-01 onwards. Same shape as Customer_Ledger_Entries_Excel: mutable after posting (Open / Remaining_Amount / Closed_at_Date), no SystemCreatedAt -> Posting_Date lookback plus an extra pass on Closed_at_Date. Open entries re-read the same way (refresh_open_field; ~1.3k open, ~20 s).",
       "name": "Vendor_Ledger_Entries_Excel",
       "display_name": "Vendor Ledger Entries",
