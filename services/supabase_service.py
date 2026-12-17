@@ -81,6 +81,17 @@ SYNC_STATE_TABLE = "etl_sync_state"
 _JSON_TYPES = {"json", "jsonb"}
 
 
+def _execute_verbatim(conn, sql: str) -> None:
+    """Run text that came out of Postgres (a view definition, a comment) as is.
+
+    text() would read a ":name" inside it - a regex '(?:abc)' is enough - as a
+    bind parameter. The driver's own cursor, called without parameters, touches
+    neither ':' nor '%', and runs in the same transaction as `conn`.
+    """
+    with conn.connection.cursor() as cur:
+        cur.execute(sql)
+
+
 class SupabaseService:
     def __init__(self, sb_config: SupabaseConfig):
         self._config = sb_config
@@ -524,12 +535,16 @@ class SupabaseService:
         silent grant of the whole thing until the next apply_sql.py run.
         """
         opts = f" WITH ({view['reloptions']})" if view["reloptions"] else ""
-        conn.execute(text(f"CREATE VIEW {view['name']}{opts} AS {view['definition']}"))
+        _execute_verbatim(conn, f"CREATE VIEW {view['name']}{opts} AS {view['definition']}")
         conn.execute(text(f"ALTER VIEW {view['name']} OWNER TO {quote_ident(view['owner'])}"))
         if view["comment"] is not None:
-            conn.execute(
-                text(f"COMMENT ON VIEW {view['name']} IS :c"), {"c": view["comment"]}
-            )
+            # COMMENT is a utility statement: Postgres takes no bind parameters in
+            # it ('syntax error at or near "$1"', which failed purchaseDocumentLines
+            # on 2026-12-17), so have Postgres quote the literal and inline it.
+            literal = conn.execute(
+                text("SELECT quote_literal(CAST(:c AS text))"), {"c": view["comment"]}
+            ).scalar_one()
+            _execute_verbatim(conn, f"COMMENT ON VIEW {view['name']} IS {literal}")
         fresh = conn.execute(
             text(
                 "SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' "
