@@ -71,3 +71,9 @@ set doc_md = doc_md
   || E'\n\nNOT_SHIPPED (migration 197): an invoice''s grn_coverage and credit_status ignore its zero-quantity (NOT_SHIPPED) lines, so an invoice whose shipped lines were all received in full is GRN_FULL; an invoice with nothing but zero lines is NOT_SHIPPED.'
 where table_name in ('o2c_invoices', 'o2c_invoices_live')
   and doc_md not like '%NOT_SHIPPED (migration 197)%';
+-- Birbal migration 535 (2026-12-17): a PO-level GRN is shared across the PO's invoices
+update warehouse.warehouse_meta
+   set doc_md = doc_md || E'
+
+ONE GRN, SEVERAL INVOICES (migration 535): Blinkit BCPL, Zepto and Flipkart Quick report one received quantity per PO x item with no invoice number. When such a PO was billed on several invoices and the receipt left one short and another in excess, the received quantity is shared oldest invoice first, each up to its billed quantity; only a real over-receipt stays as excess_qty, on the latest invoice. These lines have grn_match_method = ''po+item+split''. The PO total is the partner''s figure; the split between its invoices is ours.'
+ where table_name in ('o2c_bridge', 'o2c_bridge_live', 'o2c_invoices', 'o2c_invoices_live') and doc_md not like '%(migration 535)%';
