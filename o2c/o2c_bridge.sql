@@ -530,6 +530,10 @@ comment on view warehouse.o2c_invoice_replacements is
 -- plus 535 (2026-12-17, ticket T-0015): a PO-level GRN (hot_grn, zepto_grn, flipkart_quick_grn: one received quantity per
 -- PO x item, no invoice number) that left one invoice of the PO short and another in excess is shared oldest invoice first
 -- (CTEs split_key .. carry_all, grn_match_method 'po+item+split'). As the database prints it on 2026-12-17.
+-- plus 539 (2026-12-18): repeat invoices whose PO is written <PO>_001, _002 share the PO's GRN in that split; Blinkit's
+-- split follows the portal (invoices the portal shows received in full first), a line that gets nothing stays GRN pending,
+-- and a Blinkit line with no GRN on an invoice the portal shows received in full reads received (grn_match_method
+-- 'portal_invoice_full'). As the database prints it on 2026-12-18.
 -- 449 (owner: "DMG and FR is always Short GRN"): shgrn_cm_* and credit_status also count the memos whose reason
 -- warehouse.return_reason_map folds into SHGRN. The matview above still takes raw SHGRN only. A Birbal migration
 -- that changes this view must be copied here, or a rebuild of this file undoes it.
@@ -575,21 +579,59 @@ create or replace view warehouse.o2c_bridge as
            FROM (moved m
              JOIN public.o2c_bridge cb ON (((cb.invoice_no = m.cancelled_invoice_no) AND (cb.erp_item_no = m.erp_item_no))))
           GROUP BY m.replacement_invoice_no, m.erp_item_no
+        ), nf AS MATERIALIZED (
+         SELECT DISTINCT n.customer_no,
+            regexp_replace(n.po_number, '_0[0-9][0-9]$'::text, ''::text) AS po_number,
+            n.po_number AS po_raw,
+            n.erp_item_no
+           FROM public.o2c_bridge n
+          WHERE ((n.grn_coverage = 'NOT_FOUND'::text) AND (n.grn_feed IS NULL) AND (n.invoice_status <> 'CANCELLED'::text) AND (COALESCE(n.invoiced_qty, (0)::numeric) > (0)::numeric) AND (n.po_number <> ''::text))
+        ), bp AS MATERIALIZED (
+         SELECT t.invoice_no,
+            (p.pq / NULLIF(t.q, (0)::numeric)) AS ratio
+           FROM (( SELECT o2c_bridge.invoice_no,
+                    sum(o2c_bridge.invoiced_qty) AS q
+                   FROM public.o2c_bridge
+                  WHERE ((o2c_bridge.customer_no = 'C00524'::text) AND (o2c_bridge.invoice_status <> 'CANCELLED'::text))
+                  GROUP BY o2c_bridge.invoice_no) t
+             JOIN ( SELECT blinkit_portal_invoices.invoice_id,
+                    sum(blinkit_portal_invoices.total_grn_quantity) AS pq
+                   FROM public.blinkit_portal_invoices
+                  WHERE (blinkit_portal_invoices.grn_date IS NOT NULL)
+                  GROUP BY blinkit_portal_invoices.invoice_id) p ON ((p.invoice_id = t.invoice_no)))
         ), split_key AS MATERIALIZED (
          SELECT DISTINCT x.customer_no,
-            x.po_number,
+            regexp_replace(x.po_number, '_0[0-9][0-9]$'::text, ''::text) AS po_number,
             x.erp_item_no,
             x.grn_feed
            FROM public.o2c_bridge x
-          WHERE ((x.excess_qty > (0)::numeric) AND (x.po_number <> ''::text) AND (x.grn_feed = ANY (ARRAY['hot_grn'::text, 'zepto_grn'::text, 'flipkart_quick_grn'::text])))
+          WHERE ((x.po_number <> ''::text) AND (x.grn_feed = ANY (ARRAY['hot_grn'::text, 'zepto_grn'::text, 'flipkart_quick_grn'::text])) AND ((x.excess_qty > (0)::numeric) OR (EXISTS ( SELECT 1
+                   FROM nf
+                  WHERE ((nf.customer_no = x.customer_no) AND (nf.erp_item_no = x.erp_item_no) AND (nf.po_number = regexp_replace(x.po_number, '_0[0-9][0-9]$'::text, ''::text)))))))
+        ), split_kp AS MATERIALIZED (
+         SELECT k.customer_no,
+            k.po_number,
+            k.erp_item_no,
+            k.grn_feed,
+            k.po_number AS pn
+           FROM split_key k
+        UNION
+         SELECT k.customer_no,
+            k.po_number,
+            k.erp_item_no,
+            k.grn_feed,
+            nf.po_raw AS pn
+           FROM (split_key k
+             JOIN nf ON (((nf.customer_no = k.customer_no) AND (nf.erp_item_no = k.erp_item_no) AND (nf.po_number = k.po_number) AND (nf.po_raw <> k.po_number))))
         ), split_base AS MATERIALIZED (
          SELECT sb.invoice_no,
             sb.erp_item_no,
             sb.customer_no,
-            sb.po_number,
+            k.po_number,
             sb.invoice_date,
             COALESCE(sb.invoiced_qty, (0)::numeric) AS invoiced_qty,
-            sb.grn_feed,
+            k.grn_feed,
+            sb.grn_coverage,
             sb.grn_nos,
             COALESCE(sb.grn_date, sp.grn_date) AS grn_date,
             sb.grn_qty,
@@ -598,11 +640,59 @@ create or replace view warehouse.o2c_bridge as
             sb.grn_duplicate_rows,
             sb.grn_match_method,
             sb.short_qty,
-            sb.excess_qty
-           FROM ((split_key k
-             JOIN public.o2c_bridge sb ON (((sb.po_number = k.po_number) AND (sb.customer_no = k.customer_no) AND (sb.erp_item_no = k.erp_item_no) AND (sb.grn_feed = k.grn_feed))))
+            sb.excess_qty,
+                CASE
+                    WHEN (bp.ratio IS NOT NULL) THEN LEAST(bp.ratio, (1)::numeric)
+                    ELSE NULL::numeric
+                END AS portal_share
+           FROM (((split_kp k
+             CROSS JOIN LATERAL ( SELECT o_1.po_number,
+                    o_1.po_number_raw,
+                    o_1.po_suffixed,
+                    o_1.platform,
+                    o_1.customer_no,
+                    o_1.customer_name,
+                    o_1.customer_search_name,
+                    o_1.po_invoice_pattern,
+                    o_1.ship_to_code,
+                    o_1.ship_to_name,
+                    o_1.warehouse_code,
+                    o_1.so_no,
+                    o_1.invoice_no,
+                    o_1.invoice_date,
+                    o_1.invoice_status,
+                    o_1.cancellation_cm_no,
+                    o_1.replacement_invoice_no,
+                    o_1.replaces_invoice_no,
+                    o_1.erp_item_no,
+                    o_1.item_name,
+                    o_1.item_category,
+                    o_1.po_qty,
+                    o_1.invoiced_qty,
+                    o_1.unit_price,
+                    o_1.invoiced_value,
+                    o_1.grn_feed,
+                    o_1.grn_nos,
+                    o_1.grn_date,
+                    o_1.grn_qty,
+                    o_1.grn_rejected_qty,
+                    o_1.grn_reject_reason,
+                    o_1.grn_duplicate_rows,
+                    o_1.grn_match_method,
+                    o_1.grn_coverage,
+                    o_1.short_qty,
+                    o_1.excess_qty,
+                    o_1.short_value,
+                    o_1.shgrn_cm_nos,
+                    o_1.shgrn_cm_qty,
+                    o_1.shgrn_cm_value,
+                    o_1.credit_status
+                   FROM public.o2c_bridge o_1
+                  WHERE ((o_1.po_number = k.pn) AND (o_1.customer_no = k.customer_no) AND (o_1.erp_item_no = k.erp_item_no))
+                 OFFSET 0) sb)
              LEFT JOIN public.blinkit_portal_invoices sp ON (((sp.invoice_id = sb.invoice_no) AND (sb.customer_no = 'C00524'::text))))
-          WHERE ((sb.grn_coverage = ANY (ARRAY['ITEM_QTY'::text, 'ITEM_NOT_IN_GRN'::text])) AND (sb.invoice_status <> 'CANCELLED'::text) AND (NOT (EXISTS ( SELECT 1
+             LEFT JOIN bp ON ((bp.invoice_no = sb.invoice_no)))
+          WHERE ((((sb.grn_feed = k.grn_feed) AND (sb.grn_coverage = ANY (ARRAY['ITEM_QTY'::text, 'ITEM_NOT_IN_GRN'::text]))) OR ((sb.grn_feed IS NULL) AND (sb.grn_coverage = 'NOT_FOUND'::text) AND (COALESCE(sb.invoiced_qty, (0)::numeric) > (0)::numeric) AND ((sb.customer_no <> 'C00524'::text) OR (bp.invoice_no IS NOT NULL)))) AND (sb.invoice_status <> 'CANCELLED'::text) AND (NOT (EXISTS ( SELECT 1
                    FROM inc i
                   WHERE (i.invoice_no = sb.invoice_no)))) AND (NOT (EXISTS ( SELECT 1
                    FROM moved m
@@ -612,10 +702,13 @@ create or replace view warehouse.o2c_bridge as
             s.po_number,
             s.erp_item_no,
             s.grn_feed,
-            sum(s.grn_qty) AS pool
+            COALESCE(sum(s.grn_qty), (0)::numeric) AS pool,
+            string_agg(DISTINCT s.grn_nos, ', '::text) AS pool_grn_nos,
+            max(s.grn_date) AS pool_grn_date,
+            bool_or((s.grn_coverage = 'NOT_FOUND'::text)) AS has_nf
            FROM split_base s
           GROUP BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed
-         HAVING ((count(*) > 1) AND (sum(s.short_qty) > (0)::numeric) AND (sum(s.excess_qty) > (0)::numeric) AND (NOT bool_or(((s.grn_qty IS NOT NULL) AND (s.grn_match_method ~~ 'invoice%'::text)))))
+         HAVING ((count(*) > 1) AND (NOT bool_or(((s.grn_qty IS NOT NULL) AND (s.grn_match_method ~~ 'invoice%'::text)))) AND (((sum(s.short_qty) > (0)::numeric) AND (sum(s.excess_qty) > (0)::numeric)) OR bool_or((s.grn_coverage = 'NOT_FOUND'::text))))
         ), split_run AS (
          SELECT s.invoice_no,
             s.erp_item_no,
@@ -624,8 +717,9 @@ create or replace view warehouse.o2c_bridge as
             s.invoice_date,
             s.invoiced_qty,
             s.grn_feed,
-            s.grn_nos,
-            s.grn_date,
+            s.grn_coverage,
+            COALESCE(s.grn_nos, p.pool_grn_nos) AS grn_nos,
+            COALESCE(s.grn_date, p.pool_grn_date) AS grn_date,
             s.grn_qty,
             s.grn_rejected_qty,
             s.grn_reject_reason,
@@ -633,14 +727,17 @@ create or replace view warehouse.o2c_bridge as
             s.grn_match_method,
             s.short_qty,
             s.excess_qty,
+            s.portal_share,
             p.pool,
-            (sum(s.invoiced_qty) OVER (PARTITION BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed ORDER BY s.invoice_date, s.invoice_no) - s.invoiced_qty) AS billed_before,
+            p.has_nf,
+            (sum(s.invoiced_qty) OVER (PARTITION BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed ORDER BY s.portal_share DESC NULLS LAST, s.invoice_date, s.invoice_no) - s.invoiced_qty) AS billed_before,
             sum(s.invoiced_qty) OVER (PARTITION BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed) AS billed_all,
-            row_number() OVER (PARTITION BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed ORDER BY s.invoice_date DESC, s.invoice_no DESC) AS from_last
+            row_number() OVER (PARTITION BY s.customer_no, s.po_number, s.erp_item_no, s.grn_feed ORDER BY s.portal_share NULLS FIRST, s.invoice_date DESC, s.invoice_no DESC) AS from_last
            FROM (split_base s
              JOIN split_po p USING (customer_no, po_number, erp_item_no, grn_feed))
         ), carry_all AS MATERIALIZED (
-         SELECT c.invoice_no,
+         SELECT false AS pending,
+            c.invoice_no,
             c.erp_item_no,
             c.grn_carried_from,
             c.grn_feed,
@@ -653,7 +750,12 @@ create or replace view warehouse.o2c_bridge as
             c.grn_match_method
            FROM carry c
         UNION ALL
-         SELECT r.invoice_no,
+         SELECT (((r.customer_no = 'C00524'::text) OR r.has_nf) AND (r.portal_share IS NULL) AND (r.invoiced_qty > (0)::numeric) AND ((GREATEST(LEAST(r.invoiced_qty, (r.pool - r.billed_before)), (0)::numeric) +
+                CASE
+                    WHEN (r.from_last = 1) THEN GREATEST((r.pool - r.billed_all), (0)::numeric)
+                    ELSE (0)::numeric
+                END) = (0)::numeric)) AS pending,
+            r.invoice_no,
             r.erp_item_no,
             NULL::text AS grn_carried_from,
             r.grn_feed,
@@ -669,6 +771,11 @@ create or replace view warehouse.o2c_bridge as
             r.grn_duplicate_rows,
             'po+item+split'::text AS grn_match_method
            FROM split_run r
+          WHERE (NOT ((r.grn_coverage = 'NOT_FOUND'::text) AND (r.portal_share IS NULL) AND ((GREATEST(LEAST(r.invoiced_qty, (r.pool - r.billed_before)), (0)::numeric) +
+                CASE
+                    WHEN (r.from_last = 1) THEN GREATEST((r.pool - r.billed_all), (0)::numeric)
+                    ELSE (0)::numeric
+                END) = (0)::numeric)))
         ), xm AS MATERIALIZED (
          SELECT cm.invoice_no,
             cm.credit_memo_no
@@ -690,179 +797,289 @@ create or replace view warehouse.o2c_bridge as
              JOIN public.bc_posted_sales_cr_memo_lines cl ON (((cl."Document_No" = xm.credit_memo_no) AND (cl."Type" = 'Item'::text))))
              LEFT JOIN warehouse.item_rename_map rn ON ((rn.old_no = COALESCE(NULLIF(cl."Item_No", ''::text), cl."No"))))
           GROUP BY xm.invoice_no, COALESCE(rn.new_no, NULLIF(cl."Item_No", ''::text), cl."No")
+        ), bridged AS (
+         SELECT COALESCE(rl.original_po_number, b.po_number) AS po_number,
+            b.po_number_raw,
+            (b.po_suffixed OR COALESCE((rl.original_po_number <> b.po_number), false)) AS po_suffixed,
+            COALESCE(l.platform, b.platform) AS platform,
+            b.customer_no,
+            b.customer_name,
+            b.customer_search_name,
+            b.po_invoice_pattern,
+            b.ship_to_code,
+            b.ship_to_name,
+            b.warehouse_code,
+            b.so_no,
+            b.invoice_no,
+            b.invoice_date,
+                CASE
+                    WHEN ((b.invoice_status = 'CANCELLED'::text) OR (inc.invoice_no IS NOT NULL)) THEN 'CANCELLED'::text
+                    ELSE 'LIVE'::text
+                END AS invoice_status,
+            b.cancellation_cm_no,
+            cr.replacement_invoice_no,
+            rl.replaces_invoice_no,
+            COALESCE(bic."No", b.erp_item_no) AS erp_item_no,
+            COALESCE(bic."Description", b.item_name) AS item_name,
+            b.item_category,
+            b.po_qty,
+            b.invoiced_qty,
+            b.unit_price,
+            b.invoiced_value,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_feed
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
+                    ELSE b.grn_feed
+                END AS grn_feed,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_nos
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
+                    ELSE b.grn_nos
+                END AS grn_nos,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_date
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::date
+                    ELSE COALESCE(b.grn_date, bpi.grn_date)
+                END AS grn_date,
+                CASE
+                    WHEN ns.not_shipped THEN NULL::numeric
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_qty
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::numeric
+                    ELSE b.grn_qty
+                END AS grn_qty,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_rejected_qty
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::numeric
+                    ELSE b.grn_rejected_qty
+                END AS grn_rejected_qty,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_reject_reason
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
+                    ELSE b.grn_reject_reason
+                END AS grn_reject_reason,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_duplicate_rows
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::bigint
+                    ELSE b.grn_duplicate_rows
+                END AS grn_duplicate_rows,
+                CASE
+                    WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_match_method
+                    WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
+                    ELSE b.grn_match_method
+                END AS grn_match_method,
+                CASE
+                    WHEN (inc.invoice_no IS NOT NULL) THEN 'CANCELLED_INVOICE'::text
+                    WHEN ns.not_shipped THEN 'NOT_SHIPPED'::text
+                    WHEN (cy.invoice_no IS NOT NULL) THEN 'ITEM_QTY'::text
+                    ELSE b.grn_coverage
+                END AS grn_coverage,
+                CASE
+                    WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
+                    WHEN ns.not_shipped THEN NULL::numeric
+                    WHEN (cy.invoice_no IS NOT NULL) THEN GREATEST((b.invoiced_qty - cy.grn_qty), (0)::numeric)
+                    ELSE b.short_qty
+                END AS short_qty,
+                CASE
+                    WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
+                    WHEN ns.not_shipped THEN NULL::numeric
+                    WHEN (cy.invoice_no IS NOT NULL) THEN GREATEST((cy.grn_qty - b.invoiced_qty), (0)::numeric)
+                    ELSE b.excess_qty
+                END AS excess_qty,
+                CASE
+                    WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
+                    WHEN ns.not_shipped THEN NULL::numeric
+                    WHEN (cy.invoice_no IS NOT NULL) THEN round((GREATEST((b.invoiced_qty - cy.grn_qty), (0)::numeric) * COALESCE((b.invoiced_value / NULLIF(b.invoiced_qty, (0)::numeric)), (0)::numeric)), 2)
+                    ELSE round((b.short_qty * COALESCE((b.invoiced_value / NULLIF(b.invoiced_qty, (0)::numeric)), (0)::numeric)), 2)
+                END AS short_value,
+            sc.cm_nos AS shgrn_cm_nos,
+            sc.cm_qty AS shgrn_cm_qty,
+            sc.cm_value AS shgrn_cm_value,
+                CASE
+                    WHEN (inc.invoice_no IS NOT NULL) THEN 'INVOICE_CANCELLED'::text
+                    WHEN ns.not_shipped THEN 'NOT_SHIPPED'::text
+                    WHEN (cy.invoice_no IS NOT NULL) THEN
+                    CASE
+                        WHEN (cy.grn_qty >= b.invoiced_qty) THEN
+                        CASE
+                            WHEN (sc.cm_qty > (0)::numeric) THEN 'CREDITED_WITHOUT_SHORTAGE'::text
+                            ELSE 'GRN_FULL'::text
+                        END
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= (b.invoiced_qty - cy.grn_qty)) THEN 'SHORT_CREDITED'::text
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
+                        WHEN (sc.cm_nos IS NOT NULL) THEN 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
+                        ELSE 'SHORT_CREDIT_PENDING'::text
+                    END
+                    WHEN ((xi.invoice_no IS NULL) OR (b.grn_coverage = 'CANCELLED_INVOICE'::text)) THEN b.credit_status
+                    WHEN (b.grn_coverage = 'ITEM_QTY'::text) THEN
+                    CASE
+                        WHEN (b.grn_qty >= b.invoiced_qty) THEN
+                        CASE
+                            WHEN (sc.cm_qty > (0)::numeric) THEN 'CREDITED_WITHOUT_SHORTAGE'::text
+                            ELSE 'GRN_FULL'::text
+                        END
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= (b.invoiced_qty - b.grn_qty)) THEN 'SHORT_CREDITED'::text
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
+                        ELSE 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
+                    END
+                    WHEN (b.grn_coverage = 'ITEM_NOT_IN_GRN'::text) THEN
+                    CASE
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= b.invoiced_qty) THEN 'SHORT_CREDITED'::text
+                        WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
+                        ELSE 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
+                    END
+                    ELSE 'CREDITED_NO_GRN_VISIBILITY'::text
+                END AS credit_status,
+                CASE
+                    WHEN (b.invoice_status = 'CANCELLED'::text) THEN 'BC_CANCELLED'::text
+                    WHEN (inc.invoice_no IS NOT NULL) THEN 'INC_MEMO'::text
+                    ELSE NULL::text
+                END AS cancellation_kind,
+            COALESCE(b.cancellation_cm_no, inc.inc_cm_nos) AS cancellation_memo_no,
+            cy.grn_carried_from,
+            mv.replacement_invoice_no AS grn_moved_to,
+            b.erp_item_no AS product_item_no
+           FROM (((((((((((((public.o2c_bridge b
+             LEFT JOIN public.blinkit_portal_invoices bpi ON (((bpi.invoice_id = b.invoice_no) AND (b.customer_no = 'C00524'::text))))
+             LEFT JOIN warehouse.channel_map_locations l ON (((l.customer_no = b.customer_no) AND (l.ship_to_code = b.ship_to_code))))
+             LEFT JOIN inc ON ((inc.invoice_no = b.invoice_no)))
+             LEFT JOIN rep cr ON ((cr.cancelled_invoice_no = b.invoice_no)))
+             LEFT JOIN rep_live rl ON ((rl.invoice_no = b.invoice_no)))
+             LEFT JOIN carry_all cy ON (((cy.invoice_no = b.invoice_no) AND (cy.erp_item_no = b.erp_item_no))))
+             LEFT JOIN moved mv ON (((mv.cancelled_invoice_no = b.invoice_no) AND (mv.erp_item_no = b.erp_item_no))))
+             LEFT JOIN public.o2c_invoice_lines bil ON (((bil.invoice_no = b.invoice_no) AND (bil.erp_item_no = b.erp_item_no))))
+             LEFT JOIN public.bc_item_card bic ON (((bic."No" = bil.erp_item_no_raw) AND (bil.erp_item_no_raw <> b.erp_item_no))))
+             LEFT JOIN xi ON ((xi.invoice_no = b.invoice_no)))
+             LEFT JOIN xl ON (((xl.invoice_no = b.invoice_no) AND (xl.erp_item_no = b.erp_item_no))))
+             CROSS JOIN LATERAL ( SELECT
+                        CASE
+                            WHEN ((xl.invoice_no IS NOT NULL) AND (b.shgrn_cm_qty IS NOT NULL)) THEN concat_ws(', '::text, b.shgrn_cm_nos, xl.cm_nos)
+                            WHEN (xl.invoice_no IS NOT NULL) THEN xl.cm_nos
+                            WHEN (b.shgrn_cm_qty IS NOT NULL) THEN b.shgrn_cm_nos
+                            ELSE NULLIF(concat_ws(', '::text, b.shgrn_cm_nos, xi.cm_nos), ''::text)
+                        END AS cm_nos,
+                        CASE
+                            WHEN (xl.invoice_no IS NULL) THEN b.shgrn_cm_qty
+                            ELSE (COALESCE(b.shgrn_cm_qty, (0)::numeric) + COALESCE(xl.cm_qty, (0)::numeric))
+                        END AS cm_qty,
+                        CASE
+                            WHEN (xl.invoice_no IS NULL) THEN b.shgrn_cm_value
+                            ELSE (COALESCE(b.shgrn_cm_value, (0)::numeric) + COALESCE(xl.cm_value, (0)::numeric))
+                        END AS cm_value) sc)
+             CROSS JOIN LATERAL ( SELECT ((inc.invoice_no IS NULL) AND (b.grn_coverage <> 'CANCELLED_INVOICE'::text) AND (COALESCE(b.invoiced_qty, (0)::numeric) = (0)::numeric) AND
+                        CASE
+                            WHEN (cy.invoice_no IS NULL) THEN (b.grn_qty IS NULL)
+                            ELSE ((cy.grn_match_method = 'po+item+split'::text) AND (cy.grn_qty = (0)::numeric))
+                        END AND (COALESCE(sc.cm_qty, (0)::numeric) = (0)::numeric)) AS not_shipped) ns)
+        ), pf AS MATERIALIZED (
+         SELECT bp.invoice_no
+           FROM bp
+          WHERE (bp.ratio >= (1)::numeric)
         )
- SELECT COALESCE(rl.original_po_number, b.po_number) AS po_number,
-    b.po_number_raw,
-    (b.po_suffixed OR COALESCE((rl.original_po_number <> b.po_number), false)) AS po_suffixed,
-    COALESCE(l.platform, b.platform) AS platform,
-    b.customer_no,
-    b.customer_name,
-    b.customer_search_name,
-    b.po_invoice_pattern,
-    b.ship_to_code,
-    b.ship_to_name,
-    b.warehouse_code,
-    b.so_no,
-    b.invoice_no,
-    b.invoice_date,
+ SELECT o.po_number,
+    o.po_number_raw,
+    o.po_suffixed,
+    o.platform,
+    o.customer_no,
+    o.customer_name,
+    o.customer_search_name,
+    o.po_invoice_pattern,
+    o.ship_to_code,
+    o.ship_to_name,
+    o.warehouse_code,
+    o.so_no,
+    o.invoice_no,
+    o.invoice_date,
+    o.invoice_status,
+    o.cancellation_cm_no,
+    o.replacement_invoice_no,
+    o.replaces_invoice_no,
+    o.erp_item_no,
+    o.item_name,
+    o.item_category,
+    o.po_qty,
+    o.invoiced_qty,
+    o.unit_price,
+    o.invoiced_value,
         CASE
-            WHEN ((b.invoice_status = 'CANCELLED'::text) OR (inc.invoice_no IS NOT NULL)) THEN 'CANCELLED'::text
-            ELSE 'LIVE'::text
-        END AS invoice_status,
-    b.cancellation_cm_no,
-    cr.replacement_invoice_no,
-    rl.replaces_invoice_no,
-    COALESCE(bic."No", b.erp_item_no) AS erp_item_no,
-    COALESCE(bic."Description", b.item_name) AS item_name,
-    b.item_category,
-    b.po_qty,
-    b.invoiced_qty,
-    b.unit_price,
-    b.invoiced_value,
-        CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_feed
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
-            ELSE b.grn_feed
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::text
+            WHEN z.rb THEN COALESCE(o.grn_feed, 'hot_grn'::text)
+            ELSE o.grn_feed
         END AS grn_feed,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_nos
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
-            ELSE b.grn_nos
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::text
+            ELSE o.grn_nos
         END AS grn_nos,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_date
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::date
-            ELSE COALESCE(b.grn_date, bpi.grn_date)
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::date
+            ELSE o.grn_date
         END AS grn_date,
         CASE
-            WHEN ns.not_shipped THEN NULL::numeric
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_qty
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::numeric
-            ELSE b.grn_qty
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::numeric
+            WHEN z.rb THEN o.invoiced_qty
+            ELSE o.grn_qty
         END AS grn_qty,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_rejected_qty
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::numeric
-            ELSE b.grn_rejected_qty
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::numeric
+            ELSE o.grn_rejected_qty
         END AS grn_rejected_qty,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_reject_reason
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
-            ELSE b.grn_reject_reason
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::text
+            ELSE o.grn_reject_reason
         END AS grn_reject_reason,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_duplicate_rows
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::bigint
-            ELSE b.grn_duplicate_rows
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::bigint
+            ELSE o.grn_duplicate_rows
         END AS grn_duplicate_rows,
         CASE
-            WHEN (cy.invoice_no IS NOT NULL) THEN cy.grn_match_method
-            WHEN (mv.erp_item_no IS NOT NULL) THEN NULL::text
-            ELSE b.grn_match_method
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::text
+            WHEN z.rb THEN 'portal_invoice_full'::text
+            ELSE o.grn_match_method
         END AS grn_match_method,
         CASE
-            WHEN (inc.invoice_no IS NOT NULL) THEN 'CANCELLED_INVOICE'::text
-            WHEN ns.not_shipped THEN 'NOT_SHIPPED'::text
-            WHEN (cy.invoice_no IS NOT NULL) THEN 'ITEM_QTY'::text
-            ELSE b.grn_coverage
+            WHEN (pc.invoice_no IS NOT NULL) THEN 'NOT_FOUND'::text
+            WHEN z.rb THEN 'ITEM_QTY'::text
+            ELSE o.grn_coverage
         END AS grn_coverage,
         CASE
-            WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
-            WHEN ns.not_shipped THEN NULL::numeric
-            WHEN (cy.invoice_no IS NOT NULL) THEN GREATEST((b.invoiced_qty - cy.grn_qty), (0)::numeric)
-            ELSE b.short_qty
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::numeric
+            WHEN z.rb THEN (0)::numeric
+            ELSE o.short_qty
         END AS short_qty,
         CASE
-            WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
-            WHEN ns.not_shipped THEN NULL::numeric
-            WHEN (cy.invoice_no IS NOT NULL) THEN GREATEST((cy.grn_qty - b.invoiced_qty), (0)::numeric)
-            ELSE b.excess_qty
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::numeric
+            WHEN z.rb THEN COALESCE(o.excess_qty, (0)::numeric)
+            ELSE o.excess_qty
         END AS excess_qty,
         CASE
-            WHEN (inc.invoice_no IS NOT NULL) THEN NULL::numeric
-            WHEN ns.not_shipped THEN NULL::numeric
-            WHEN (cy.invoice_no IS NOT NULL) THEN round((GREATEST((b.invoiced_qty - cy.grn_qty), (0)::numeric) * COALESCE((b.invoiced_value / NULLIF(b.invoiced_qty, (0)::numeric)), (0)::numeric)), 2)
-            ELSE round((b.short_qty * COALESCE((b.invoiced_value / NULLIF(b.invoiced_qty, (0)::numeric)), (0)::numeric)), 2)
+            WHEN (pc.invoice_no IS NOT NULL) THEN NULL::numeric
+            WHEN z.rb THEN (0)::numeric
+            ELSE o.short_value
         END AS short_value,
-    sc.cm_nos AS shgrn_cm_nos,
-    sc.cm_qty AS shgrn_cm_qty,
-    sc.cm_value AS shgrn_cm_value,
+    o.shgrn_cm_nos,
+    o.shgrn_cm_qty,
+    o.shgrn_cm_value,
         CASE
-            WHEN (inc.invoice_no IS NOT NULL) THEN 'INVOICE_CANCELLED'::text
-            WHEN ns.not_shipped THEN 'NOT_SHIPPED'::text
-            WHEN (cy.invoice_no IS NOT NULL) THEN
+            WHEN (pc.invoice_no IS NOT NULL) THEN
             CASE
-                WHEN (cy.grn_qty >= b.invoiced_qty) THEN
-                CASE
-                    WHEN (sc.cm_qty > (0)::numeric) THEN 'CREDITED_WITHOUT_SHORTAGE'::text
-                    ELSE 'GRN_FULL'::text
-                END
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= (b.invoiced_qty - cy.grn_qty)) THEN 'SHORT_CREDITED'::text
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
-                WHEN (sc.cm_nos IS NOT NULL) THEN 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
-                ELSE 'SHORT_CREDIT_PENDING'::text
+                WHEN (o.shgrn_cm_nos IS NOT NULL) THEN 'CREDITED_NO_GRN_VISIBILITY'::text
+                ELSE 'GRN_NOT_AVAILABLE'::text
             END
-            WHEN ((xi.invoice_no IS NULL) OR (b.grn_coverage = 'CANCELLED_INVOICE'::text)) THEN b.credit_status
-            WHEN (b.grn_coverage = 'ITEM_QTY'::text) THEN
+            WHEN z.rb THEN
             CASE
-                WHEN (b.grn_qty >= b.invoiced_qty) THEN
-                CASE
-                    WHEN (sc.cm_qty > (0)::numeric) THEN 'CREDITED_WITHOUT_SHORTAGE'::text
-                    ELSE 'GRN_FULL'::text
-                END
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= (b.invoiced_qty - b.grn_qty)) THEN 'SHORT_CREDITED'::text
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
-                ELSE 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
+                WHEN (o.shgrn_cm_qty > (0)::numeric) THEN 'CREDITED_WITHOUT_SHORTAGE'::text
+                ELSE 'GRN_FULL'::text
             END
-            WHEN (b.grn_coverage = 'ITEM_NOT_IN_GRN'::text) THEN
-            CASE
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) >= b.invoiced_qty) THEN 'SHORT_CREDITED'::text
-                WHEN (COALESCE(sc.cm_qty, (0)::numeric) > (0)::numeric) THEN 'SHORT_PARTIALLY_CREDITED'::text
-                ELSE 'SHORT_CREDITED_AT_INVOICE_LEVEL'::text
-            END
-            ELSE 'CREDITED_NO_GRN_VISIBILITY'::text
+            ELSE o.credit_status
         END AS credit_status,
-        CASE
-            WHEN (b.invoice_status = 'CANCELLED'::text) THEN 'BC_CANCELLED'::text
-            WHEN (inc.invoice_no IS NOT NULL) THEN 'INC_MEMO'::text
-            ELSE NULL::text
-        END AS cancellation_kind,
-    COALESCE(b.cancellation_cm_no, inc.inc_cm_nos) AS cancellation_memo_no,
-    cy.grn_carried_from,
-    mv.replacement_invoice_no AS grn_moved_to,
-    b.erp_item_no AS product_item_no
-   FROM (((((((((((((public.o2c_bridge b
-     LEFT JOIN public.blinkit_portal_invoices bpi ON (((bpi.invoice_id = b.invoice_no) AND (b.customer_no = 'C00524'::text))))
-     LEFT JOIN warehouse.channel_map_locations l ON (((l.customer_no = b.customer_no) AND (l.ship_to_code = b.ship_to_code))))
-     LEFT JOIN inc ON ((inc.invoice_no = b.invoice_no)))
-     LEFT JOIN rep cr ON ((cr.cancelled_invoice_no = b.invoice_no)))
-     LEFT JOIN rep_live rl ON ((rl.invoice_no = b.invoice_no)))
-     LEFT JOIN carry_all cy ON (((cy.invoice_no = b.invoice_no) AND (cy.erp_item_no = b.erp_item_no))))
-     LEFT JOIN moved mv ON (((mv.cancelled_invoice_no = b.invoice_no) AND (mv.erp_item_no = b.erp_item_no))))
-     LEFT JOIN public.o2c_invoice_lines bil ON (((bil.invoice_no = b.invoice_no) AND (bil.erp_item_no = b.erp_item_no))))
-     LEFT JOIN public.bc_item_card bic ON (((bic."No" = bil.erp_item_no_raw) AND (bil.erp_item_no_raw <> b.erp_item_no))))
-     LEFT JOIN xi ON ((xi.invoice_no = b.invoice_no)))
-     LEFT JOIN xl ON (((xl.invoice_no = b.invoice_no) AND (xl.erp_item_no = b.erp_item_no))))
-     CROSS JOIN LATERAL ( SELECT
-                CASE
-                    WHEN ((xl.invoice_no IS NOT NULL) AND (b.shgrn_cm_qty IS NOT NULL)) THEN concat_ws(', '::text, b.shgrn_cm_nos, xl.cm_nos)
-                    WHEN (xl.invoice_no IS NOT NULL) THEN xl.cm_nos
-                    WHEN (b.shgrn_cm_qty IS NOT NULL) THEN b.shgrn_cm_nos
-                    ELSE NULLIF(concat_ws(', '::text, b.shgrn_cm_nos, xi.cm_nos), ''::text)
-                END AS cm_nos,
-                CASE
-                    WHEN (xl.invoice_no IS NULL) THEN b.shgrn_cm_qty
-                    ELSE (COALESCE(b.shgrn_cm_qty, (0)::numeric) + COALESCE(xl.cm_qty, (0)::numeric))
-                END AS cm_qty,
-                CASE
-                    WHEN (xl.invoice_no IS NULL) THEN b.shgrn_cm_value
-                    ELSE (COALESCE(b.shgrn_cm_value, (0)::numeric) + COALESCE(xl.cm_value, (0)::numeric))
-                END AS cm_value) sc)
-     CROSS JOIN LATERAL ( SELECT ((inc.invoice_no IS NULL) AND (b.grn_coverage <> 'CANCELLED_INVOICE'::text) AND (COALESCE(b.invoiced_qty, (0)::numeric) = (0)::numeric) AND
-                CASE
-                    WHEN (cy.invoice_no IS NULL) THEN (b.grn_qty IS NULL)
-                    ELSE ((cy.grn_match_method = 'po+item+split'::text) AND (cy.grn_qty = (0)::numeric))
-                END AND (COALESCE(sc.cm_qty, (0)::numeric) = (0)::numeric)) AS not_shipped) ns);
+    o.cancellation_kind,
+    o.cancellation_memo_no,
+    o.grn_carried_from,
+    o.grn_moved_to,
+    o.product_item_no
+   FROM (((bridged o
+     LEFT JOIN pf ON ((pf.invoice_no = o.invoice_no)))
+     LEFT JOIN carry_all pc ON ((pc.pending AND (pc.invoice_no = o.invoice_no) AND (pc.erp_item_no = o.product_item_no) AND (o.invoice_status = 'LIVE'::text))))
+     CROSS JOIN LATERAL ( SELECT ((pf.invoice_no IS NOT NULL) AND (o.invoice_status = 'LIVE'::text) AND (COALESCE(o.invoiced_qty, (0)::numeric) > (0)::numeric) AND (o.grn_coverage = 'NOT_FOUND'::text) AND (pc.invoice_no IS NULL)) AS rb) z);
 
 create or replace view warehouse.o2c_invoices as
 select po_number,
