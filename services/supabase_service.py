@@ -889,6 +889,17 @@ class SupabaseService:
         ) + ")"
         max_rows = max(1, 60000 // max(1, len(all_cols)))
         with self._engine.begin() as conn:
+            # Keep these statements out of pg_stat_statements. Each distinct
+            # row count is a new entry with up to ~490 KB of text; by Dec 2026
+            # they were most of a 350 MB history that Supabase's own exporter
+            # re-reads constantly, spilling it to temp files every time.
+            # LOCAL: this transaction only. Savepoint: if the role may not set
+            # it, the upsert still goes ahead.
+            try:
+                with conn.begin_nested():
+                    conn.exec_driver_sql("SET LOCAL pg_stat_statements.track = 'none'")
+            except Exception as exc:
+                logger.debug(f"pg_stat_statements.track not set: {exc}")
             for start in range(0, len(prepared), max_rows):
                 chunk = prepared[start:start + max_rows]
                 params = tuple(r[c] for r in chunk for c in all_cols)
