@@ -174,6 +174,8 @@ class SyncService:
         # Key columns where '' is a real value (blank Ship_To_Code = whole
         # customer) rather than a missing key.
         self._db.pk_allow_empty[table_name] = set(service.get("pk_allow_empty", []))
+        if service.get("exact_decimals"):
+            self._db.exact_decimal_tables.add(table_name)
 
         try:
             if strategy == "series_key":

@@ -109,7 +109,10 @@ BC):
     `Quantity` arrive as JSON integers whenever the sampled page happens to
     hold whole numbers — without the widening Postgres would silently round
     every later `12.5` to `13`). The check runs per page *before* the
-    upsert, so it is lossless. Columns are never dropped or narrowed. The
+    upsert, so it is lossless. A table that materialized views read cannot be
+    widened; with `"exact_decimals": true` (return order lines) its column
+    stays whole, rounded, and the exact value goes to `<column>_Exact`.
+    Columns are never dropped or narrowed. The
     primary key is the configured business key (e.g. `No` / `Entry_No`),
     and every table gets a `_synced_at` timestamp.
 -   **Validation**: rows with a null/empty primary key are written to
