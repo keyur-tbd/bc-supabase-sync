@@ -133,6 +133,11 @@
       "incremental_include_undated": true,
       "chunk": "monthly",
       "lookback_days": 90,
+      "missing_parents": {
+        "service": "Sales_Return_Order_Excel",
+        "column": "Document_No",
+        "min_key": "27SRO"
+      },
       "sync_start_date": "2024-04-01"
     },
     {

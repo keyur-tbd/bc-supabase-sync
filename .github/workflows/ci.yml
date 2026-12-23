@@ -103,6 +103,13 @@ jobs:
                           datetime.date.fromisoformat(src["min_date"])
                       except (TypeError, ValueError):
                           problems.append(f"{s['name']}: series_source.min_date must be YYYY-MM-DD")
+              mp = s.get("missing_parents")
+              if mp is not None:
+                  parent = next((x for x in services if x["name"] == mp.get("service")), None)
+                  if not (parent and parent.get("enabled", True) and isinstance(parent.get("primary_key"), str)):
+                      problems.append(f"{s['name']}: missing_parents.service must be an enabled service with a single key")
+                  if not (mp.get("column") and mp.get("min_key")):
+                      problems.append(f"{s['name']}: missing_parents needs column and min_key")
               sf = s.get("static_filter")
               if sf is not None and not (isinstance(sf, str) and sf.strip()):
                   problems.append(f"{s['name']}: static_filter must be a non-empty OData predicate")
@@ -116,6 +123,9 @@ jobs:
               sys.exit("config problems:\n  " + "\n  ".join(problems))
           print(f"{len(services)} service(s) valid")
           PY
+
+      - name: Unit tests (no network, no DB)
+        run: python -m unittest discover -s tests -v
 
       - name: Check the SQL fingerprint headers parse
         run: |

@@ -27,8 +27,8 @@
 -- reads or writes. Safe to reapply on every sync, which is what happens.
 --
 -- Applies to the bc_* tables listed below AND, dynamically, to every table in
--- the schema above 250,000 rows - including the ad/marketplace tables owned by
--- other pipelines sharing this database (instamart_ads_performance at 10.5M
+-- the schema above 250,000 rows that this login may alter - including the
+-- ad/marketplace tables filled by other pipelines sharing this database (instamart_ads_performance at 10.5M
 -- rows needs 2,104,376 dead tuples to trigger by default). Added on the user's
 -- instruction 2026-09-02. Those tables ARE being autovacuumed, unlike the bc_*
 -- ones, because their backfills insert enough to cross the insert threshold -
@@ -83,8 +83,10 @@ BEGIN
         END;
     END LOOP;
 
-    -- Everything else above 250k rows, whoever owns it. Catches tables that
-    -- grow past the line later without anyone editing this file.
+    -- Everything else above 250k rows that this login may alter. Catches tables
+    -- that grow past the line later without anyone editing this file. A table
+    -- another login owns is left to its owner: ALTER TABLE on it is an error,
+    -- and one such table crossing 250k rows failed every run from 2026-12-22.
     FOR r IN
         SELECT s.relname
         FROM pg_stat_user_tables s
@@ -92,6 +94,7 @@ BEGIN
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND s.n_live_tup > 250000
           AND NOT (s.relname = ANY(tables))
+          AND pg_has_role(c.relowner, 'USAGE')
     LOOP
         BEGIN
             EXECUTE format(
