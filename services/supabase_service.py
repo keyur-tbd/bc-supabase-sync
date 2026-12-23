@@ -699,6 +699,26 @@ class SupabaseService:
         with self._engine.connect() as conn:
             return {r[0] for r in conn.execute(sql).fetchall()}
 
+    def keys_without_parent(self, child_table: str, child_column: str, parent_table: str, parent_key: str,
+                            min_key: str, limit: int) -> list[str]:
+        """Documents present in child_table with no row in parent_table, newest number first.
+
+        min_key bounds it to the numbers the parent table is meant to hold:
+        the lines go back further than the headers, on purpose.
+        """
+        ccol, pcol = normalize_column_name(child_column), normalize_column_name(parent_key)
+        if ccol not in self._existing_columns(child_table) or pcol not in self._existing_columns(parent_table):
+            return []
+        c, p = quote_ident(ccol), quote_ident(pcol)
+        sql = text(
+            f"SELECT d FROM (SELECT DISTINCT {c} AS d FROM {qualified_table(self._schema, child_table)} "
+            f"WHERE {c} >= :min_key) x "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {qualified_table(self._schema, parent_table)} h WHERE h.{p} = x.d) "
+            f"ORDER BY d DESC LIMIT :lim"
+        )
+        with self._engine.connect() as conn:
+            return [r[0] for r in conn.execute(sql, {"min_key": min_key, "lim": limit}).fetchall()]
+
     def delete_rows_not_in(self, table_name: str, primary_key, keys: set[tuple]) -> int:
         """Delete every row whose key is NOT in `keys` (each key a tuple of text values, in
         primary_key order). For full-refresh services whose source deletes rows: a draft

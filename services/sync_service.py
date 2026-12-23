@@ -69,6 +69,9 @@ DEFAULT_OPEN_REFRESH_HOURS = 12
 OPEN_REFRESH_BATCH = 80
 OPEN_REFRESH_KEY_LIMIT = 8000
 
+# Missing parents (missing_parents): how many one run asks BC for, newest first.
+MISSING_PARENT_LIMIT = 1000
+
 
 def _odata_str(value: str) -> str:
     """Single-quoted OData string literal; an embedded quote is doubled."""
@@ -207,6 +210,11 @@ class SyncService:
                 processed += p
                 failed += f
                 open_refreshed = True
+
+            if service.get("missing_parents"):
+                p, f = self._fetch_missing_parents(service, stats)
+                processed += p
+                failed += f
 
             status = "success" if failed == 0 else "partial_failure"
             self._db.mark_run_completed(name, status=status, records_processed=processed, records_failed=failed)
@@ -433,6 +441,56 @@ class SyncService:
             # entry is never deleted in BC, so this wants a person to look.
             logger.warning(f"[{name}] Open refresh: {len(gone)} entries held open here were not "
                            f"returned by BC at all: {', '.join(gone[:10])}{' ...' if len(gone) > 10 else ''}")
+        return total_p, total_f
+
+    def _missing_parents(self, service) -> tuple[dict, list[str]]:
+        """The parent service of a lines service, and the documents that have lines here but no header."""
+        spec = service["missing_parents"]
+        parent = next((s for s in load_web_services() if s["name"] == spec["service"]), None)
+        if parent is None:
+            raise ValueError(f"missing_parents names an unknown or disabled service: {spec['service']}")
+        keys = self._db.keys_without_parent(
+            service["table_name"], spec["column"], parent["table_name"], parent["primary_key"],
+            min_key=spec["min_key"], limit=MISSING_PARENT_LIMIT,
+        )
+        return parent, keys
+
+    def _fetch_missing_parents(self, service, stats) -> tuple[int, int]:
+        """Fetch the header of every document whose lines arrived without one.
+
+        A return order can be entered today with a Document_Date months back.
+        Its lines come through (they are undated), but the header service only
+        re-reads the last 40 days of Document_Date and the page has no
+        modified timestamp, so the header never arrives and
+        its PRN reads "SRO creation pending" in Birbal (found 2026-12-23).
+        Runs after the lines, so it sees what this very run brought in.
+
+        A header BC no longer has (the order was posted or deleted) is asked
+        for again each run: a few requests of 80 keys. A failure here is
+        logged and never fails the lines, which are already stored; the next
+        run asks again.
+        """
+        name = service["name"]
+        total_p = total_f = 0
+        try:
+            parent, keys = self._missing_parents(service)
+            if not keys:
+                return 0, 0
+            pname, key = parent["name"], parent["primary_key"]
+            self._db.pk_allow_empty[parent["table_name"]] = set(parent.get("pk_allow_empty", []))
+            returned: set[str] = set()
+            for i in range(0, len(keys), OPEN_REFRESH_BATCH):
+                odata_filter = " or ".join(f"{key} eq {_odata_key(k)}" for k in keys[i:i + OPEN_REFRESH_BATCH])
+                for records, _next_url in self._api.fetch_pages(pname, odata_filter=odata_filter):
+                    p, f = self._process_page(pname, parent["table_name"], key, None, records, stats,
+                                              quarantine_invalid=bool(parent.get("quarantine_missing_pk", True)))
+                    total_p += p
+                    total_f += f
+                    returned.update(str(r.get(key)) for r in records)
+            logger.info(f"[{name}] Missing parents: {len(keys)} documents had lines but no {pname} record; "
+                        f"BC returned {len(returned)}, the other {len(keys) - len(returned)} are no longer open there.")
+        except Exception:  # noqa: BLE001 - see the docstring
+            logger.exception(f"[{name}] Missing parents: could not be fetched; the next run asks again.")
         return total_p, total_f
 
     def _run_series_key(
