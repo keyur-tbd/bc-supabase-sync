@@ -72,6 +72,9 @@ OPEN_REFRESH_KEY_LIMIT = 8000
 # Missing parents (missing_parents): how many one run asks BC for, newest first.
 MISSING_PARENT_LIMIT = 1000
 
+# Unfinished documents (recheck_unfinished): how many one run re-reads, newest first.
+RECHECK_LIMIT = 4000
+
 
 def _odata_str(value: str) -> str:
     """Single-quoted OData string literal; an embedded quote is doubled."""
@@ -210,6 +213,12 @@ class SyncService:
                 processed += p
                 failed += f
                 open_refreshed = True
+
+            # A full backfill has just read every document, so there is nothing older to go back for.
+            if service.get("recheck_unfinished") and not do_backfill:
+                p, f = self._recheck_unfinished(service, stats, lookback_days)
+                processed += p
+                failed += f
 
             if service.get("missing_parents"):
                 p, f = self._fetch_missing_parents(service, stats)
@@ -476,21 +485,57 @@ class SyncService:
             parent, keys = self._missing_parents(service)
             if not keys:
                 return 0, 0
-            pname, key = parent["name"], parent["primary_key"]
             self._db.pk_allow_empty[parent["table_name"]] = set(parent.get("pk_allow_empty", []))
-            returned: set[str] = set()
-            for i in range(0, len(keys), OPEN_REFRESH_BATCH):
-                odata_filter = " or ".join(f"{key} eq {_odata_key(k)}" for k in keys[i:i + OPEN_REFRESH_BATCH])
-                for records, _next_url in self._api.fetch_pages(pname, odata_filter=odata_filter):
-                    p, f = self._process_page(pname, parent["table_name"], key, None, records, stats,
-                                              quarantine_invalid=bool(parent.get("quarantine_missing_pk", True)))
-                    total_p += p
-                    total_f += f
-                    returned.update(str(r.get(key)) for r in records)
-            logger.info(f"[{name}] Missing parents: {len(keys)} documents had lines but no {pname} record; "
-                        f"BC returned {len(returned)}, the other {len(keys) - len(returned)} are no longer open there.")
+            returned = 0
+            for p, f, n in self._read_by_key(parent, keys, stats):
+                total_p, total_f, returned = total_p + p, total_f + f, returned + n
+            logger.info(f"[{name}] Missing parents: {len(keys)} documents had lines but no {parent['name']} record; "
+                        f"BC returned {returned}, the other {len(keys) - returned} are no longer open there.")
         except Exception:  # noqa: BLE001 - see the docstring
             logger.exception(f"[{name}] Missing parents: could not be fetched; the next run asks again.")
+        return total_p, total_f
+
+    def _read_by_key(self, service, keys, stats):
+        """Re-read these documents from BC by number and store them, OPEN_REFRESH_BATCH to a request.
+        Yields (stored, failed, returned by BC) per page, so what is already stored counts if a later page fails."""
+        key = service["primary_key"]
+        for i in range(0, len(keys), OPEN_REFRESH_BATCH):
+            odata_filter = " or ".join(f"{key} eq {_odata_key(k)}" for k in keys[i:i + OPEN_REFRESH_BATCH])
+            for records, _next_url in self._api.fetch_pages(service["name"], odata_filter=odata_filter):
+                p, f = self._process_page(service["name"], service["table_name"], key, None, records, stats,
+                                          quarantine_invalid=bool(service.get("quarantine_missing_pk", True)))
+                yield p, f, len(records)
+
+    def _recheck_unfinished(self, service, stats, lookback_days: int) -> tuple[int, int]:
+        """Re-read every document older than the lookback that nothing has finished yet.
+
+        A return order's Status moves (Open, Pending Approval, Released) while
+        its Document_Date stays put and the page has no modified timestamp, so
+        once it is older than lookback_days its status here froze until the
+        credit memo arrived. A longer lookback re-reads tens of thousands of
+        finished orders and still misses the oldest; asking by number for the
+        ones without a credit memo covers any age in a few requests, and an
+        order leaves the list when its memo arrives.
+
+        A failure is logged and never fails the dated pass, which is already
+        stored; the next run asks again.
+        """
+        name, spec = service["name"], service["recheck_unfinished"]
+        total_p = total_f = returned = 0
+        try:
+            keys = self._db.unfinished_keys(
+                service["table_name"], service["primary_key"], service["incremental_field"],
+                before=date.today() - timedelta(days=lookback_days),
+                done_table=spec["done_table"], done_column=spec["done_column"], limit=RECHECK_LIMIT,
+            )
+            if len(keys) >= RECHECK_LIMIT:
+                logger.warning(f"[{name}] Unfinished re-read: only the newest {RECHECK_LIMIT} are re-read.")
+            for p, f, n in self._read_by_key(service, keys, stats):
+                total_p, total_f, returned = total_p + p, total_f + f, returned + n
+            logger.info(f"[{name}] Unfinished re-read: {len(keys)} documents older than {lookback_days} days with no "
+                        f"{spec['done_table']} row; BC returned {returned}, the other {len(keys) - returned} are gone there.")
+        except Exception:  # noqa: BLE001 - see the docstring
+            logger.exception(f"[{name}] Unfinished re-read failed; the next run asks again.")
         return total_p, total_f
 
     def _run_series_key(

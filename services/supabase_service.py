@@ -719,6 +719,23 @@ class SupabaseService:
         with self._engine.connect() as conn:
             return [r[0] for r in conn.execute(sql, {"min_key": min_key, "lim": limit}).fetchall()]
 
+    def unfinished_keys(self, table: str, key: str, date_field: str, before: date,
+                        done_table: str, done_column: str, limit: int) -> list[str]:
+        """Documents dated before `before` that done_table does not mention, newest first."""
+        kcol, dcol, xcol = (normalize_column_name(c) for c in (key, date_field, done_column))
+        if not {kcol, dcol} <= self._existing_columns(table) or xcol not in self._existing_columns(done_table):
+            return []
+        k, d, x = quote_ident(kcol), quote_ident(dcol), quote_ident(xcol)
+        # The finished set is built once: done_column has no index, so asking per document takes minutes.
+        sql = text(
+            f"WITH done AS MATERIALIZED (SELECT DISTINCT {x} AS k FROM {qualified_table(self._schema, done_table)} "
+            f"WHERE {x} <> '') "
+            f"SELECT t.{k} FROM {qualified_table(self._schema, table)} t LEFT JOIN done ON done.k = t.{k} "
+            f"WHERE done.k IS NULL AND t.{d} < :before ORDER BY t.{d} DESC, t.{k} DESC LIMIT :lim"
+        )
+        with self._engine.connect() as conn:
+            return [r[0] for r in conn.execute(sql, {"before": before, "lim": limit}).fetchall()]
+
     def delete_rows_not_in(self, table_name: str, primary_key, keys: set[tuple]) -> int:
         """Delete every row whose key is NOT in `keys` (each key a tuple of text values, in
         primary_key order). For full-refresh services whose source deletes rows: a draft
