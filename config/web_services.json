@@ -111,6 +111,10 @@
       "incremental_is_datetime": false,
       "chunk": "monthly",
       "lookback_days": 40,
+      "recheck_unfinished": {
+        "done_table": "bc_posted_sales_credit_memo_lines",
+        "done_column": "Order_No"
+      },
       "sync_start_date": "2025-04-01",
       "enabled": true
     },

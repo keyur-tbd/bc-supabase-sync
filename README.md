@@ -14,7 +14,7 @@ BC):
 | `General_Ledger_Entries_Excel` | `bc_general_ledger_entries` | date | `Posting_Date` | `SystemCreatedAt` (datetime) |
 | `Item_Ledger_Entries_Excel` | `bc_item_ledger_entries` | date | `Posting_Date` | `Posting_Date` |
 | `Posted_Sales_Credit_Memo_Excel` | `bc_posted_sales_credit_memo` | date | `Posting_Date` | `Posting_Date` |
-| `Sales_Return_Order_Excel` | `bc_sales_return_order` | date | `Document_Date` | `Document_Date` |
+| `Sales_Return_Order_Excel` | `bc_sales_return_order` | date | `Document_Date` | `Document_Date`; then, by number, every older order with no posted credit memo yet (`recheck_unfinished`: its `Status` still moves) |
 | `Sales_Return_Order_ExcelSalesLines` | `bc_sales_return_order_lines` | date | `Shipment_Date` | `Shipment_Date` (+ undated rows); then the `Sales_Return_Order_Excel` header of any document that has lines but no header (`missing_parents`: one entered now with an old `Document_Date` is outside the header's 40 days) |
 | `Posted_Sales_Invoice_Excel` | `bc_posted_sales_invoice_excel` | date | `Posting_Date` | `Posting_Date` |
 | `Posted_Sales_Credit_Memo_Lines_Excel` | `bc_posted_sales_credit_memo_lines` | series_key | — | `Document_No` above stored max per series |

@@ -103,6 +103,12 @@ jobs:
                           datetime.date.fromisoformat(src["min_date"])
                       except (TypeError, ValueError):
                           problems.append(f"{s['name']}: series_source.min_date must be YYYY-MM-DD")
+              ru = s.get("recheck_unfinished")
+              if ru is not None:
+                  if strategy != "date" or not isinstance(s.get("primary_key"), str):
+                      problems.append(f"{s['name']}: recheck_unfinished needs the date strategy and a single key")
+                  if ru.get("done_table") not in {x.get("table_name") for x in services} or not ru.get("done_column"):
+                      problems.append(f"{s['name']}: recheck_unfinished needs a synced done_table and a done_column")
               mp = s.get("missing_parents")
               if mp is not None:
                   parent = next((x for x in services if x["name"] == mp.get("service")), None)
