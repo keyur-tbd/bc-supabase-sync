@@ -779,6 +779,14 @@ class SupabaseService:
         with self._engine.connect() as conn:
             return [r[0] for r in conn.execute(sql, {"before": before, "lim": limit}).fetchall()]
 
+    def mark_rows(self, table: str, key: str, keys: list[str], column: str, value: str) -> int:
+        """Set `column` to `value` on these rows, touching only the ones that do not say so yet."""
+        k, c = quote_ident(normalize_column_name(key)), quote_ident(normalize_column_name(column))
+        sql = text(f"UPDATE {qualified_table(self._schema, table)} SET {c} = :value, {quote_ident(SYNCED_AT_COL)} = now() "
+                   f"WHERE {k} = ANY(:keys) AND {c} IS DISTINCT FROM :value")
+        with self._engine.begin() as conn:
+            return conn.execute(sql, {"value": value, "keys": list(keys)}).rowcount or 0
+
     def delete_rows_not_in(self, table_name: str, primary_key, keys: set[tuple]) -> int:
         """Delete every row whose key is NOT in `keys` (each key a tuple of text values, in
         primary_key order). For full-refresh services whose source deletes rows: a draft

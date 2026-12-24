@@ -109,6 +109,9 @@ jobs:
                       problems.append(f"{s['name']}: recheck_unfinished needs the date strategy and a single key")
                   if ru.get("done_table") not in {x.get("table_name") for x in services} or not ru.get("done_column"):
                       problems.append(f"{s['name']}: recheck_unfinished needs a synced done_table and a done_column")
+                  dm = ru.get("deleted_mark")
+                  if dm is not None and not (dm.get("column") and dm.get("value") and dm["column"] != s["primary_key"]):
+                      problems.append(f"{s['name']}: recheck_unfinished.deleted_mark needs a column (not the key) and a value")
               mp = s.get("missing_parents")
               if mp is not None:
                   parent = next((x for x in services if x["name"] == mp.get("service")), None)
