@@ -20,6 +20,11 @@ LINES = next(s for s in load_web_services() if s["name"] == "Sales_Return_Order_
 class FakeDb:
     def __init__(self, keys):
         self.keys, self.asked, self.stored, self.pk_allow_empty = keys, None, [], {}
+        self.marked = []
+
+    def mark_rows(self, *args):
+        self.marked.append(args)
+        return len(args[2])
 
     def keys_without_parent(self, *args, **kwargs):
         self.asked = (args, kwargs)
@@ -86,12 +91,44 @@ class RecheckUnfinished(unittest.TestCase):
 
     def test_rereads_the_old_orders_without_a_memo(self):
         db, api = FakeDb(["27SROXXX-00001", "26SROXXX-00002"]), FakeApi(["27SROXXX-00001"])
-        self.assertEqual(self.run_it(db, api), (1, 0))
+        with mock.patch.dict(HEADERS["recheck_unfinished"]):
+            del HEADERS["recheck_unfinished"]["deleted_mark"]
+            self.assertEqual(self.run_it(db, api), (1, 0))
+        self.assertEqual(db.marked, [])
         self.assertEqual(db.stored, [("bc_sales_return_order", "No", ["27SROXXX-00001"])])
         self.assertEqual(db.asked[0], ("bc_sales_return_order", "No", "Document_Date"))
         self.assertEqual(db.asked[1]["before"], date.today() - timedelta(days=40))
         self.assertEqual((db.asked[1]["done_table"], db.asked[1]["done_column"]),
                          ("bc_posted_sales_credit_memo_lines", "Order_No"))
+
+    def test_marks_the_orders_bc_no_longer_has(self):
+        keys = [f"27SROXXX-{i:05d}" for i in range(200)]
+        db = FakeDb(keys)
+        self.assertEqual(self.run_it(db, FakeApi(keys[:150])), (150, 0))
+        self.assertEqual(db.asked[1]["before"], date.today() + timedelta(days=1))
+        self.assertEqual(db.marked, [("bc_sales_return_order", "No", keys[150:], "Status", "Deleted in ERP")])
+
+    def test_marks_nothing_when_all_came_back(self):
+        db = FakeDb(["27SROXXX-00001"])
+        self.run_it(db, FakeApi(["27SROXXX-00001"]))
+        self.assertEqual(db.marked, [])
+
+    def test_marks_nothing_when_most_are_missing_or_a_batch_fails(self):
+        keys = [f"27SROXXX-{i:05d}" for i in range(200)]
+        for api in (FakeApi([]), FakeApi(keys[:99])):
+            db = FakeDb(keys)
+            self.run_it(db, api)
+            self.assertEqual(db.marked, [])
+
+        class FailsLate(FakeApi):
+            def fetch_pages(self, *args, **kwargs):
+                if len(self.calls) == 2:
+                    raise RuntimeError("BC is down")
+                yield from super().fetch_pages(*args, **kwargs)
+
+        db = FakeDb(keys)
+        self.assertEqual(self.run_it(db, FailsLate(keys)), (160, 0))
+        self.assertEqual(db.marked, [])
 
     def test_nothing_unfinished_asks_bc_nothing(self):
         api = FakeApi([])

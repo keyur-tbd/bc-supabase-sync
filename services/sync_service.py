@@ -74,6 +74,9 @@ MISSING_PARENT_LIMIT = 1000
 
 # Unfinished documents (recheck_unfinished): how many one run re-reads, newest first.
 RECHECK_LIMIT = 4000
+# A re-read that comes back with less than this share of what it asked for marks nothing as deleted: a broken
+# filter or a lost permission looks exactly like thousands of deletions. In Dec 2026 five in six came back.
+DELETED_MIN_RETURNED = 0.5
 
 
 def _odata_str(value: str) -> str:
@@ -490,7 +493,7 @@ class SyncService:
             self._db.pk_allow_empty[parent["table_name"]] = set(parent.get("pk_allow_empty", []))
             returned = 0
             for p, f, n in self._read_by_key(parent, keys, stats):
-                total_p, total_f, returned = total_p + p, total_f + f, returned + n
+                total_p, total_f, returned = total_p + p, total_f + f, returned + len(n)
             logger.info(f"[{name}] Missing parents: {len(keys)} documents had lines but no {parent['name']} record; "
                         f"BC returned {returned}, the other {len(keys) - returned} are no longer open there.")
         except Exception:  # noqa: BLE001 - see the docstring
@@ -499,17 +502,17 @@ class SyncService:
 
     def _read_by_key(self, service, keys, stats):
         """Re-read these documents from BC by number and store them, OPEN_REFRESH_BATCH to a request.
-        Yields (stored, failed, returned by BC) per page, so what is already stored counts if a later page fails."""
+        Yields (stored, failed, keys BC returned) per page, so what is already stored counts if a later page fails."""
         key = service["primary_key"]
         for i in range(0, len(keys), OPEN_REFRESH_BATCH):
             odata_filter = " or ".join(f"{key} eq {_odata_key(k)}" for k in keys[i:i + OPEN_REFRESH_BATCH])
             for records, _next_url in self._api.fetch_pages(service["name"], odata_filter=odata_filter):
                 p, f = self._process_page(service["name"], service["table_name"], key, None, records, stats,
                                           quarantine_invalid=bool(service.get("quarantine_missing_pk", True)))
-                yield p, f, len(records)
+                yield p, f, [str(r.get(key)) for r in records]
 
     def _recheck_unfinished(self, service, stats, lookback_days: int) -> tuple[int, int]:
-        """Re-read every document older than the lookback that nothing has finished yet.
+        """Re-read by number every document that nothing has finished yet, and mark the ones BC no longer has.
 
         A return order's Status moves (Open, Pending Approval, Released) while
         its Document_Date stays put and the page has no modified timestamp, so
@@ -519,23 +522,42 @@ class SyncService:
         ones without a credit memo covers any age in a few requests, and an
         order leaves the list when its memo arrives.
 
+        With `deleted_mark`, orders inside the lookback are asked for too, and
+        an order BC does not return gets that Status here. An upsert-only copy
+        never notices a deletion: on 2026-12-24, 258 orders deleted in BC
+        still read Open, and the MIS counted some of them as returns. The row
+        stays, and is asked for again each run, so an order BC returns again
+        gets its real Status back through the normal upsert.
+
         A failure is logged and never fails the dated pass, which is already
         stored; the next run asks again.
         """
         name, spec = service["name"], service["recheck_unfinished"]
-        total_p = total_f = returned = 0
+        mark = spec.get("deleted_mark")
+        total_p = total_f = 0
+        returned: set[str] = set()
         try:
             keys = self._db.unfinished_keys(
                 service["table_name"], service["primary_key"], service["incremental_field"],
-                before=date.today() - timedelta(days=lookback_days),
+                before=date.today() + timedelta(days=1 if mark else -lookback_days),
                 done_table=spec["done_table"], done_column=spec["done_column"], limit=RECHECK_LIMIT,
             )
             if len(keys) >= RECHECK_LIMIT:
                 logger.warning(f"[{name}] Unfinished re-read: only the newest {RECHECK_LIMIT} are re-read.")
             for p, f, n in self._read_by_key(service, keys, stats):
-                total_p, total_f, returned = total_p + p, total_f + f, returned + n
-            logger.info(f"[{name}] Unfinished re-read: {len(keys)} documents older than {lookback_days} days with no "
-                        f"{spec['done_table']} row; BC returned {returned}, the other {len(keys) - returned} are gone there.")
+                total_p, total_f = total_p + p, total_f + f
+                returned.update(n)
+            gone = [k for k in keys if k not in returned]
+            logger.info(f"[{name}] Unfinished re-read: {len(keys)} documents with no {spec['done_table']} row"
+                        f"{'' if mark else f', older than {lookback_days} days'}; "
+                        f"BC returned {len(keys) - len(gone)}, the other {len(gone)} are gone there.")
+            if mark and gone:
+                if len(keys) - len(gone) < DELETED_MIN_RETURNED * len(keys):
+                    logger.warning(f"[{name}] Unfinished re-read: too few came back to trust; none marked as deleted.")
+                else:
+                    n = self._db.mark_rows(service["table_name"], service["primary_key"], gone,
+                                           mark["column"], mark["value"])
+                    logger.info(f"[{name}] Unfinished re-read: {n} newly marked '{mark['value']}'.")
         except Exception:  # noqa: BLE001 - see the docstring
             logger.exception(f"[{name}] Unfinished re-read failed; the next run asks again.")
         return total_p, total_f
