@@ -137,6 +137,7 @@
       "incremental_include_undated": true,
       "chunk": "monthly",
       "lookback_days": 90,
+      "exact_decimals": true,
       "missing_parents": {
         "service": "Sales_Return_Order_Excel",
         "column": "Document_No",

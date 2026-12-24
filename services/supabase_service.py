@@ -43,6 +43,7 @@ import json
 import logging
 import time
 from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,9 @@ class SupabaseService:
         # "customer-level"). Populated per service by SyncService from the
         # optional pk_allow_empty list in web_services.json.
         self.pk_allow_empty: dict[str, set[str]] = {}
+        # Tables whose whole-number columns stay whole, with the exact value
+        # beside them (exact_decimals in web_services.json).
+        self.exact_decimal_tables: set[str] = set()
 
         connect_args: dict[str, Any] = {}
         if sb_config.use_pooler or sb_config.is_transaction_pooler:
@@ -365,6 +369,8 @@ class SupabaseService:
         added, legacy VARCHARs promoted to TEXT) - never altered
         destructively.
         """
+        if table_name in self.exact_decimal_tables:
+            self._keep_exact_decimals(table_name, sample_rows)
         inferred = infer_schema(sample_rows, json_columns=json_columns)
         existing_cols = self._existing_columns(table_name)
         pk_cols = normalize_pk(primary_key)
@@ -404,6 +410,43 @@ class SupabaseService:
         #    are left untouched.
         self._promote_varchars_to_text(table_name, inferred, pk_cols)
         return inferred
+
+    def _keep_exact_decimals(self, table_name: str, rows: list[dict]) -> None:
+        """Split decimals bound for a BIGINT column: whole number there, exact value in <column>_Exact.
+
+        For a table whose columns cannot be widened because materialized
+        views read them: one decimal quantity failed the whole load on
+        2026-12-23. Changes `rows` in place, before the schema check and the
+        upsert, so neither sees a fraction for a BIGINT column. Rounds half
+        away from zero, as Postgres does on assignment.
+
+        <column>_Exact is added the first time that column carries a decimal,
+        and from then on is written for every row, so a corrected quantity
+        never leaves an old decimal behind. NULL means the row has not been
+        read since: read it as coalesce(<column>_Exact, <column>).
+        """
+        types = self._existing_column_types(table_name)
+        whole = {c for c, (dtype, _) in types.items() if dtype in ("bigint", "integer", "smallint")}
+        decimal_cols = {c for row in rows for c, v in row.items()
+                        if c in whole and isinstance(v, float) and not v.is_integer()}
+        exact = {c: normalize_column_name(f"{c}_Exact") for c in whole}
+        new = sorted(c for c in decimal_cols if exact[c] not in types)
+        if new:
+            logger.info(f"{table_name}: first decimal in {new}; adding a column for the exact value of each.")
+            with self._engine.begin() as conn:
+                for c in new:
+                    conn.execute(text(f"ALTER TABLE {qualified_table(self._schema, table_name)} "
+                                      f"ADD COLUMN IF NOT EXISTS {quote_ident(exact[c])} NUMERIC"))
+            self._known_columns.pop(table_name, None)
+        paired = {c: x for c, x in exact.items() if x in types or c in decimal_cols}
+        for row in rows:
+            for c in whole & row.keys():
+                v = row[c]
+                if isinstance(v, float):
+                    v = Decimal(str(v))
+                    row[c] = int(v.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+                if c in paired:
+                    row[paired[c]] = v
 
     def _promote_varchars_to_text(self, table_name: str, inferred: dict[str, str], pk_cols: list[str]) -> None:
         protected = set(pk_cols) | {SYNCED_AT_COL, RAW_JSON_COL}
