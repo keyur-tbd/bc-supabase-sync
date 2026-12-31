@@ -684,6 +684,28 @@
       "sync_strategy": "full_refresh",
       "enabled": true,
       "max_page_size": 10000
+    },
+    {
+      "_NOTE": "ADDED 2026-12-31 for Birbal's Plant boards (is an order still running): production orders still open in the ERP. Only a handful at a time. An order leaves this page when it is finished and turns up in Finished_Production_Order_Excel. NO prune, so its old row stays here: always let the finished table win.",
+      "name": "Released_Production_Order_Excel",
+      "display_name": "Released Production Orders",
+      "object_type": "Page",
+      "object_id": 99000831,
+      "table_name": "bc_released_production_order",
+      "primary_key": "No",
+      "sync_strategy": "full_refresh",
+      "enabled": true
+    },
+    {
+      "_NOTE": "ADDED 2026-12-31 with Released_Production_Order_Excel: production orders closed in the ERP. A few hundred rows. Last_Date_Modified is NOT the day the order was closed (it stays at the order's start).",
+      "name": "Finished_Production_Order_Excel",
+      "display_name": "Finished Production Orders",
+      "object_type": "Page",
+      "object_id": 99000867,
+      "table_name": "bc_finished_production_order",
+      "primary_key": "No",
+      "sync_strategy": "full_refresh",
+      "enabled": true
     }
   ]
 }
